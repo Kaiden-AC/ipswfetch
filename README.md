@@ -25,9 +25,10 @@ The tool:
    `BuildManifest.plist`, picking the build identity matching the device's
    boardconfig. The boardconfig is taken from `-boardconfig` if given,
    otherwise from the "Identifiers" table of The Apple Wiki device article
-   (e.g. `iPhone9,3` -> `D101AP`), and disambiguated against the boards
-   actually present in the IPSW. If the manifest can't be used, it falls back
-   to filename matching.
+   (e.g. `iPhone9,3` -> `D101AP`), the article prose / keys-page `Model`
+   fields for articles without a table (e.g. `iPhone8,1` -> `N71AP`,
+   `N71mAP`), and disambiguated against the boards actually present in the
+   IPSW. If the manifest can't be used, it falls back to filename matching.
 4. Downloads only the wanted entries with HTTP Range requests, decompresses
    them (Store/Deflate) and verifies the CRC32. Very old iOS builds are
    supported too (`.dfu` / `.img3` formats, e.g. iOS 9).
@@ -39,6 +40,9 @@ go build -o ipswfetch .
 ```
 
 No dependencies outside the standard library.
+
+Run the test suite with `go test ./...` (the tests are offline and use local
+HTTP range servers / synthetic ZIP archives).
 
 ## Usage
 
@@ -65,6 +69,7 @@ Flags:
 | `-device` | device identifier, e.g. `iPhone9,3` |
 | `-version` | marketing version (`15.4`) or build number (`19E241`) |
 | `-boardconfig` | only download files matching this boardconfig (e.g. `d10ap`) |
+| `-variant` | only use build identities whose Variant matches this case-insensitive substring (repeatable, comma-separated), e.g. `Upgrade` or `Erase`; by default all matching variants are resolved |
 | `-image` | download a specific image by BuildManifest tag instead of the default set (repeatable, comma-separated), e.g. `-image RestoreRamDisk,LLB` |
 | `-tags` | list the image tags available in the IPSW for the selected board and exit |
 | `-keys` | print the IV and Key for the requested images (from The Apple Wiki keys page) without downloading |
@@ -98,6 +103,30 @@ board — run `-tags` to see them up front.
 
 Without `-image`, the default set (iBSS, iBEC, DeviceTree, kernelcache) is
 downloaded.
+
+### Build identity variants and duplicate tags
+
+Apple's `BuildManifest.plist` reuses the same tag across build identity
+variants. A common case is `RestoreRamDisk`: in a `Customer Upgrade Install
+(IPSW)` identity it points to the update ramdisk, while in a `Customer Erase
+Install (IPSW)` identity it points to the actual restore ramdisk. For example,
+on iPhone9,3 15.4 the same tag resolves to `018-27120-343.dmg` (Upgrade) and
+`018-26907-342.dmg` (Erase).
+
+By default the tool resolves every matching variant for the selected board(s)
+and downloads each distinct file, labelling variant-specific entries in the
+listing. To select just one variant, use `-variant` (case-insensitive
+substring):
+
+```
+ipswfetch -image RestoreRamDisk -variant Erase iPhone9,3 15.4     # restore ramdisk
+ipswfetch -image RestoreRamDisk -variant Upgrade iPhone9,3 15.4   # update ramdisk
+ipswfetch -image RestoreRamDisk iPhone9,3 15.4                    # both, labelled
+```
+
+If two distinct archive paths share the same basename, the second is saved
+under a path-derived filename (e.g. `Firmware_dfu_file.bin`) instead of being
+silently skipped.
 
 ## Fetching the IV and Key (`-keys`)
 

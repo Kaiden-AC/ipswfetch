@@ -9,6 +9,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -202,18 +203,47 @@ func dictGetCI(m map[string]interface{}, key string) interface{} {
 	return nil
 }
 
-// selectIdentity picks the build identity for the given boardconfig
-// (e.g. "d101ap"). Identities with a "Variant" containing "Upgrade" are
-// preferred, as those are the normal restore path.
-func selectIdentity(identities []interface{}, boardconfig string) map[string]interface{} {
-	norm := func(s string) string {
-		s = strings.ToLower(strings.TrimSpace(s))
-		// Normalize "d101ap" -> "d101" so "D101AP" matches either form.
-		return strings.TrimSuffix(s, "ap")
-	}
-	want := norm(boardconfig)
+func normalizeIdentityBoard(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	// Normalize "d101ap" -> "d101" so "D101AP" matches either form.
+	return strings.TrimSuffix(s, "ap")
+}
 
-	var upgrade, other map[string]interface{}
+func identityVariant(ident map[string]interface{}) string {
+	info := plistDict(dictGetCI(ident, "Info"))
+	if info == nil {
+		return ""
+	}
+	return plistString(dictGetCI(info, "Variant"))
+}
+
+func variantMatches(variant string, queries []string) bool {
+	if len(queries) == 0 {
+		return true
+	}
+	nv := normalizeTag(variant)
+	for _, q := range queries {
+		nq := normalizeTag(q)
+		if nq == "" {
+			continue
+		}
+		if nq == "all" || strings.Contains(nv, nq) {
+			return true
+		}
+	}
+	return false
+}
+
+// selectIdentities returns the build identities for the given boardconfig
+// (e.g. "d101ap"), optionally narrowed by variant substrings (e.g. "Upgrade"
+// or "Erase"). It returns all matching variants so a tag that maps to
+// different files in different variants (such as RestoreRamDisk, which is the
+// update ramdisk in Upgrade identities and the restore ramdisk in Erase
+// identities) can be resolved to every candidate instead of silently picking
+// one. Identities with a Variant containing "Upgrade" are ordered first.
+func selectIdentities(identities []interface{}, boardconfig string, variants []string) []map[string]interface{} {
+	want := normalizeIdentityBoard(boardconfig)
+	var matches []map[string]interface{}
 	for _, iv := range identities {
 		ident := plistDict(iv)
 		if ident == nil {
@@ -224,19 +254,49 @@ func selectIdentity(identities []interface{}, boardconfig string) map[string]int
 			continue
 		}
 		class := plistString(dictGetCI(info, "DeviceClass"))
-		if norm(class) != want {
+		if normalizeIdentityBoard(class) != want {
 			continue
 		}
 		variant := plistString(dictGetCI(info, "Variant"))
-		if other == nil {
-			other = ident
+		if !variantMatches(variant, variants) {
+			continue
 		}
-		if strings.Contains(strings.ToLower(variant), "upgrade") {
-			upgrade = ident
+		matches = append(matches, ident)
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		vi := identityVariant(matches[i])
+		vj := identityVariant(matches[j])
+		ui := strings.Contains(strings.ToLower(vi), "upgrade")
+		uj := strings.Contains(strings.ToLower(vj), "upgrade")
+		if ui != uj {
+			return ui
+		}
+		return strings.ToLower(vi) < strings.ToLower(vj)
+	})
+	return matches
+}
+
+// selectIdentity picks the preferred build identity for the given boardconfig.
+func selectIdentity(identities []interface{}, boardconfig string) map[string]interface{} {
+	matches := selectIdentities(identities, boardconfig, nil)
+	if len(matches) == 0 {
+		return nil
+	}
+	return matches[0]
+}
+
+// availableVariantsForBoard lists the distinct variants available for a
+// boardconfig, for error messages.
+func availableVariantsForBoard(identities []interface{}, boardconfig string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, ident := range selectIdentities(identities, boardconfig, nil) {
+		v := identityVariant(ident)
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
 		}
 	}
-	if upgrade != nil {
-		return upgrade
-	}
-	return other
+	sort.Strings(out)
+	return out
 }

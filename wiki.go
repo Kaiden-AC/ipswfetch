@@ -89,17 +89,108 @@ func fetchWikitext(title string) (string, error) {
 	return parseData.Parse.Wikitext, nil
 }
 
+// splitTopLevel splits s on sep, ignoring separators inside nested templates
+// ({{...}}) and wiki links ([[...]]).
+func splitTopLevel(s string, sep byte) []string {
+	var parts []string
+	curly, square := 0, 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if i+1 < len(s) {
+			switch s[i : i+2] {
+			case "{{":
+				curly++
+				i++
+				continue
+			case "}}":
+				if curly > 0 {
+					curly--
+				}
+				i++
+				continue
+			case "[[":
+				square++
+				i++
+				continue
+			case "]]":
+				if square > 0 {
+					square--
+				}
+				i++
+				continue
+			}
+		}
+		if s[i] == sep && curly == 0 && square == 0 {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
 // parseKeyWikitext parses the {{keys ...}} template into a key/value map.
 func parseKeyWikitext(data string) map[string]string {
 	pageData := make(map[string]string)
+	lower := strings.ToLower(data)
 
-	start := strings.Index(data, "{{")
-	end := strings.Index(data, "}}")
-	if start == -1 || end == -1 || end <= start {
-		return pageData
+	// Locate the {{keys ...}} template specifically rather than the first
+	// template on the page (which could be a banner or comment template).
+	start := -1
+	for from := 0; from < len(data); {
+		i := strings.Index(lower[from:], "{{")
+		if i < 0 {
+			break
+		}
+		i += from
+		j := i + 2
+		for j < len(data) && (data[j] == ' ' || data[j] == '\t' || data[j] == '\n' || data[j] == '\r') {
+			j++
+		}
+		if strings.HasPrefix(lower[j:], "keys") && (j+4 >= len(data) || !isASCIILetter(data[j+4])) {
+			start = i
+			break
+		}
+		from = i + 2
+	}
+	if start == -1 {
+		// Fallback for unusual pages that omit the template name.
+		start = strings.Index(data, "{{")
+		if start == -1 {
+			return pageData
+		}
 	}
 
-	for _, part := range strings.Split(data[start+2:end], "|") {
+	// Find the matching closing braces, accounting for nested templates.
+	depth := 0
+	end := -1
+scan:
+	for i := start; i+1 < len(data); {
+		switch data[i : i+2] {
+		case "{{":
+			depth++
+			i += 2
+		case "}}":
+			depth--
+			if depth == 0 {
+				end = i
+				break scan
+			}
+			i += 2
+		default:
+			i++
+		}
+	}
+	if end == -1 {
+		// Tolerate unbalanced markup and take the first closing braces.
+		e := strings.Index(data[start+2:], "}}")
+		if e == -1 {
+			return pageData
+		}
+		end = start + 2 + e
+	}
+
+	for _, part := range splitTopLevel(data[start+2:end], '|') {
 		kv := strings.SplitN(part, "=", 2)
 		if len(kv) != 2 {
 			continue
@@ -123,7 +214,7 @@ func extractURL(v string) string {
 	}
 	rest := v[idx:]
 	end := len(rest)
-	for _, sep := range []string{" ", "]", "|", ")", "<"} {
+	for _, sep := range []string{" ", "]", "|", ")", "<", "}", "\n", "\r", "\t"} {
 		if i := strings.Index(rest, sep); i != -1 && i < end {
 			end = i
 		}
@@ -161,11 +252,13 @@ func LookupBoardConfig(device string) ([]string, error) {
 		}
 	}
 
+	var pages []string
 	for _, hit := range searchData.Query.Search {
 		wikitext, err := fetchWikitext(hit.Title)
 		if err != nil {
 			continue
 		}
+		pages = append(pages, wikitext)
 
 		// Strategy 1: MediaWiki table rows ("|-") containing the device;
 		// the boardconfig is a later cell in the same row.
@@ -207,7 +300,43 @@ func LookupBoardConfig(device string) ([]string, error) {
 			}
 		}
 	}
+
+	// Strategy 3: some older device articles (e.g. iPhone 6s / iPhone8,1)
+	// have no Identifiers table and only mention the boardconfigs (N71AP,
+	// N71mAP) in their prose. If the structured strategies found nothing,
+	// scan the whole article for digit-bearing boardconfig tokens.
+	if len(candidates) == 0 {
+		for _, wikitext := range pages {
+			for _, tok := range alphanumericTokens(wikitext) {
+				if boardConfigPattern.MatchString(tok) && hasDigit(tok) {
+					add(tok)
+				}
+			}
+		}
+	}
 	return candidates, nil
+}
+
+func hasDigit(s string) bool {
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// pageValue fetches a template parameter case-insensitively.
+func pageValue(page map[string]string, key string) string {
+	if v, ok := page[key]; ok {
+		return v
+	}
+	for k, v := range page {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			return v
+		}
+	}
+	return ""
 }
 
 func alphanumericTokens(s string) []string {
@@ -249,6 +378,7 @@ func LookupFirmware(device, version string) (*FirmwareInfo, error) {
 	wantBuild := buildPattern.MatchString(version)
 
 	// Prefer a page whose Version (or Build) exactly matches the query.
+	var matchedWithoutURL string
 	for _, hit := range searchData.Query.Search {
 		wikitext, err := fetchWikitext(hit.Title)
 		if err != nil {
@@ -256,7 +386,7 @@ func LookupFirmware(device, version string) (*FirmwareInfo, error) {
 		}
 		page := parseKeyWikitext(wikitext)
 
-		ver, build := page["Version"], page["Build"]
+		ver, build := pageValue(page, "Version"), pageValue(page, "Build")
 
 		// Version fields often contain wiki markup, e.g.
 		// "15.4 [[Release Candidate|RC]] and 15.4"; extract the bare number.
@@ -265,11 +395,11 @@ func LookupFirmware(device, version string) (*FirmwareInfo, error) {
 		pageBuild := buildLikePattern.FindString(build)
 
 		info := &FirmwareInfo{
-			Device:      page["Device"],
+			Device:      pageValue(page, "Device"),
 			Version:     pageVersion,
 			Build:       pageBuild,
-			Codename:    page["Codename"],
-			DownloadURL: extractURL(page["DownloadURL"]),
+			Codename:    pageValue(page, "Codename"),
+			DownloadURL: extractURL(pageValue(page, "DownloadURL")),
 			PageData:    page,
 		}
 
@@ -281,10 +411,16 @@ func LookupFirmware(device, version string) (*FirmwareInfo, error) {
 		}
 		if matched {
 			if info.DownloadURL == "" {
-				return nil, fmt.Errorf("wiki page %q has no DownloadURL (the IPSW may not be available for download)", hit.Title)
+				if matchedWithoutURL == "" {
+					matchedWithoutURL = hit.Title
+				}
+				continue
 			}
 			return info, nil
 		}
+	}
+	if matchedWithoutURL != "" {
+		return nil, fmt.Errorf("wiki page %q has no DownloadURL (the IPSW may not be available for download)", matchedWithoutURL)
 	}
 
 	// Never substitute a near-miss: only an exact Version/Build match is

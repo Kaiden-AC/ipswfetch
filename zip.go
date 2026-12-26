@@ -4,7 +4,6 @@
 package main
 
 import (
-	"bytes"
 	"compress/flate"
 	"encoding/binary"
 	"fmt"
@@ -82,18 +81,27 @@ func httpRange(client *http.Client, url string, start, length int64) (io.ReadClo
 }
 
 func fetchRange(client *http.Client, url string, start, length int64) ([]byte, error) {
+	if length < 0 {
+		return nil, fmt.Errorf("invalid negative range length %d", length)
+	}
+	if length == 0 {
+		return []byte{}, nil
+	}
 	body, err := httpRange(client, url, start, length)
 	if err != nil {
 		return nil, err
 	}
 	defer body.Close()
-	buf := make([]byte, 0, length)
-	w := bytes.NewBuffer(buf)
 	lr := &limitedReader{r: body, n: length}
-	if _, err := w.ReadFrom(lr); err != nil {
+	data, err := io.ReadAll(lr)
+	if err != nil {
 		return nil, err
 	}
-	return w.Bytes(), nil
+	if int64(len(data)) != length {
+		return nil, fmt.Errorf("short read for range bytes=%d-%d: got %d bytes, want %d",
+			start, start+length-1, len(data), length)
+	}
+	return data, nil
 }
 
 type limitedReader struct {
@@ -122,18 +130,19 @@ func detectSize(client *http.Client, url string) (int64, error) {
 		req.Header.Set("User-Agent", userAgent)
 		if resp, err := client.Do(req); err == nil {
 			resp.Body.Close()
-			if resp.ContentLength > 0 && resp.StatusCode < 400 {
+			if resp.StatusCode == http.StatusOK && resp.ContentLength > 0 {
 				return resp.ContentLength, nil
 			}
 		}
 	}
 
-	// Fall back to a 1-byte range probe.
+	// Fall back to a 1-byte range probe. A prefix range is more widely
+	// supported than a suffix range (bytes=-1).
 	req, err = http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Range", "bytes=-1")
+	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -141,7 +150,7 @@ func detectSize(client *http.Client, url string) (int64, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusPartialContent {
-		cr := resp.Header.Get("Content-Range") // "bytes 123-456/789"
+		cr := resp.Header.Get("Content-Range") // "bytes 0-0/789"
 		if i := strings.LastIndex(cr, "/"); i != -1 {
 			var total int64
 			if _, err := fmt.Sscanf(cr[i+1:], "%d", &total); err == nil && total > 0 {
@@ -194,21 +203,35 @@ func OpenRemoteZip(url string) (*RemoteZip, error) {
 	// ZIP64 handling: if any of the 32-bit fields are saturated, parse the
 	// ZIP64 EOCD locator + record instead.
 	if cdSize == 0xFFFFFFFF || cdOffset == 0xFFFFFFFF || totalEntries == 0xFFFF {
-		loc := findSignature(tail, sigZip64EOCDLocator)
-		if loc < 0 {
+		// The ZIP64 locator normally sits immediately before the EOCD record.
+		loc := -1
+		if eocd >= 20 && binary.LittleEndian.Uint32(tail[eocd-20:]) == sigZip64EOCDLocator {
+			loc = eocd - 20
+		} else if p := findSignature(tail[:eocd], sigZip64EOCDLocator); p >= 0 && p+20 <= len(tail) {
+			loc = p
+		}
+		if loc < 0 || loc+20 > len(tail) {
 			return nil, fmt.Errorf("ZIP64 end of central directory locator not found")
 		}
 		zip64Offset := binary.LittleEndian.Uint64(tail[loc+8:])
+		if zip64Offset > uint64(size) {
+			return nil, fmt.Errorf("ZIP64 end of central directory offset %d is past end of archive", zip64Offset)
+		}
 		z64, err := fetchRange(client, url, int64(zip64Offset), 56)
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch ZIP64 end of central directory: %w", err)
 		}
-		if binary.LittleEndian.Uint32(z64) != sigZip64EndOfCentralDir {
+		if len(z64) < 56 || binary.LittleEndian.Uint32(z64) != sigZip64EndOfCentralDir {
 			return nil, fmt.Errorf("invalid ZIP64 end of central directory signature")
 		}
 		totalEntries = binary.LittleEndian.Uint64(z64[32:])
 		cdSize = binary.LittleEndian.Uint64(z64[40:])
 		cdOffset = binary.LittleEndian.Uint64(z64[48:])
+	}
+
+	if cdOffset > uint64(size) || cdSize > uint64(size)-cdOffset {
+		return nil, fmt.Errorf("central directory (offset %d, size %d) extends past end of archive (%d)",
+			cdOffset, cdSize, size)
 	}
 
 	cd, err := fetchRange(client, url, int64(cdOffset), int64(cdSize))
@@ -273,6 +296,8 @@ func parseCentralDirectory(cd []byte, expected uint64) ([]ZipEntry, error) {
 
 		// ZIP64 extra field fills in any fields that were 0xFFFFFFFF, in order:
 		// uncompressed size, compressed size, local header offset, disk start.
+		needZip64 := uncompSize == 0xFFFFFFFF || compSize == 0xFFFFFFFF || localOffset == 0xFFFFFFFF
+		foundZip64 := false
 		extra := cd[extraStart : extraStart+extraLen]
 		for eoff := 0; eoff+4 <= len(extra); {
 			headerID := binary.LittleEndian.Uint16(extra[eoff:])
@@ -282,6 +307,20 @@ func parseCentralDirectory(cd []byte, expected uint64) ([]ZipEntry, error) {
 				break
 			}
 			if headerID == zip64ExtraField {
+				foundZip64 = true
+				need := 0
+				if uncompSize == 0xFFFFFFFF {
+					need += 8
+				}
+				if compSize == 0xFFFFFFFF {
+					need += 8
+				}
+				if localOffset == 0xFFFFFFFF {
+					need += 8
+				}
+				if dataStart+need > len(extra) {
+					return nil, fmt.Errorf("truncated ZIP64 extra field in central directory entry %q", string(cd[nameStart:extraStart]))
+				}
 				p := dataStart
 				read64 := func() uint64 {
 					v := binary.LittleEndian.Uint64(extra[p:])
@@ -301,6 +340,9 @@ func parseCentralDirectory(cd []byte, expected uint64) ([]ZipEntry, error) {
 			}
 			eoff = dataStart + dataSize
 		}
+		if needZip64 && !foundZip64 {
+			return nil, fmt.Errorf("missing ZIP64 extra field in central directory entry %q", string(cd[nameStart:extraStart]))
+		}
 
 		entries = append(entries, ZipEntry{
 			Name:              string(cd[nameStart:extraStart]),
@@ -312,11 +354,32 @@ func parseCentralDirectory(cd []byte, expected uint64) ([]ZipEntry, error) {
 		})
 		off = nextEntry
 	}
+	if uint64(len(entries)) != expected {
+		return nil, fmt.Errorf("central directory contains %d entries, expected %d", len(entries), expected)
+	}
 	return entries, nil
 }
 
 // Download streams the given entry to dst, verifying its CRC32.
 func (z *RemoteZip) Download(entry ZipEntry, dst io.Writer, progress func(done, total uint64)) error {
+	if entry.Method != methodStore && entry.Method != methodDeflate {
+		return fmt.Errorf("unsupported compression method %d for %s", entry.Method, entry.Name)
+	}
+	if entry.CompressedSize == 0 {
+		// Nothing to fetch. Only an empty stored entry is valid here; an empty
+		// deflate stream is truncated. Still verify the recorded sizes/CRC.
+		if entry.Method == methodDeflate {
+			return fmt.Errorf("truncated deflate stream for %s", entry.Name)
+		}
+		if entry.UncompressedSize != 0 {
+			return fmt.Errorf("size mismatch for %s (got 0, want %d)", entry.Name, entry.UncompressedSize)
+		}
+		if entry.CRC32 != 0 {
+			return fmt.Errorf("CRC32 mismatch for %s (got 0x00000000, want 0x%08x)", entry.Name, entry.CRC32)
+		}
+		return nil
+	}
+
 	// Local file header: fixed 30 bytes, then variable name/extra.
 	head, err := fetchRange(z.client, z.url, int64(entry.LocalHeaderOffset), 30)
 	if err != nil {
@@ -335,20 +398,26 @@ func (z *RemoteZip) Download(entry ZipEntry, dst io.Writer, progress func(done, 
 	}
 	defer body.Close()
 
-	pr := &progressReader{r: body, total: entry.CompressedSize, progress: progress}
+	// Never read past the entry's compressed size, even if the server sends
+	// more bytes than requested.
+	lr := &limitedReader{r: body, n: int64(entry.CompressedSize)}
+	pr := &progressReader{r: lr, total: entry.CompressedSize, progress: progress}
 
 	var src io.Reader = pr
 	if entry.Method == methodDeflate {
-		src = flate.NewReader(pr)
-	} else if entry.Method != methodStore {
-		return fmt.Errorf("unsupported compression method %d for %s", entry.Method, entry.Name)
+		fr := flate.NewReader(pr)
+		defer fr.Close()
+		src = fr
 	}
 
 	h := crc32.NewIEEE()
-	if _, err := io.Copy(io.MultiWriter(dst, h), src); err != nil {
+	n, err := io.Copy(io.MultiWriter(dst, h), src)
+	if err != nil {
 		return fmt.Errorf("failed to write %s: %w", entry.Name, err)
 	}
-
+	if uint64(n) != entry.UncompressedSize {
+		return fmt.Errorf("size mismatch for %s (got %d bytes, want %d)", entry.Name, n, entry.UncompressedSize)
+	}
 	if got := h.Sum32(); got != entry.CRC32 {
 		return fmt.Errorf("CRC32 mismatch for %s (got 0x%08x, want 0x%08x)", entry.Name, got, entry.CRC32)
 	}

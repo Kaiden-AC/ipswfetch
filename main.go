@@ -77,15 +77,6 @@ func tagEquivalents(tag string) []string {
 	}
 }
 
-func containsNorm(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
-}
-
 // findZipContaining returns the path of a zip entry whose base name contains
 // the (already normalized) needle, preferring an exact match.
 func findZipContaining(entries []ZipEntry, needle string) string {
@@ -116,19 +107,27 @@ func findZipContaining(entries []ZipEntry, needle string) string {
 func wikiComponentPaths(pageData map[string]string, entries []ZipEntry, comps []component) map[string]string {
 	out := map[string]string{}
 	for _, c := range comps {
-		cands := tagEquivalents(c.tag)
-		for k, v := range pageData {
-			if !containsNorm(cands, normalizeTag(k)) {
-				continue
+		for _, cand := range tagEquivalents(c.tag) {
+			var keys []string
+			for k := range pageData {
+				if normalizeTag(k) == cand {
+					keys = append(keys, k)
+				}
 			}
-			nv := normalizeTag(v)
-			if len(nv) < 4 {
-				continue
+			sort.Strings(keys)
+			for _, k := range keys {
+				nv := normalizeTag(pageData[k])
+				if len(nv) < 4 {
+					continue
+				}
+				if p := findZipContaining(entries, nv); p != "" {
+					out[c.name] = p
+					break
+				}
 			}
-			if p := findZipContaining(entries, nv); p != "" {
-				out[c.name] = p
+			if out[c.name] != "" {
+				break
 			}
-			break
 		}
 	}
 	return out
@@ -162,8 +161,12 @@ func wikiFilename(tag, v string) string {
 	if strings.Contains(v, ".") {
 		return v
 	}
-	switch normalizeTag(tag) {
-	case "rootfs", "restoreramdisk", "updateramdisk":
+	norm := normalizeTag(tag)
+	switch {
+	case norm == "rootfs", norm == "os",
+		strings.HasPrefix(norm, "rootfs"),
+		strings.HasPrefix(norm, "restoreramdisk"),
+		strings.HasPrefix(norm, "updateramdisk"):
 		return v + ".dmg"
 	}
 	return v
@@ -203,6 +206,9 @@ func keysForTag(pageData map[string]string, tag string) *componentKeys {
 	if looksNotEncrypted(ck.Key) {
 		ck.Key = ""
 	}
+	if looksNotEncrypted(ck.KBAG) {
+		ck.KBAG = ""
+	}
 	if ck.KBAG == "" && ck.IV != "" && ck.Key != "" {
 		ck.KBAG = ck.IV + ck.Key
 	}
@@ -212,6 +218,7 @@ func keysForTag(pageData map[string]string, tag string) *componentKeys {
 var wikiMetaKeys = map[string]bool{
 	"version": true, "build": true, "device": true, "codename": true,
 	"baseband": true, "downloadurl": true, "releasetype": true, "branding": true,
+	"model": true, "model2": true, "model3": true,
 }
 
 // wikiResolvingTags lists the keys-page tags that map to an actual file in
@@ -224,6 +231,7 @@ func wikiResolvingTags(pageData map[string]string, entries []ZipEntry) []string 
 	for k, v := range pageData {
 		norm := normalizeTag(k)
 		if wikiMetaKeys[norm] ||
+			(strings.HasPrefix(norm, "model") && hasDigit(norm)) ||
 			strings.HasSuffix(norm, "iv") ||
 			strings.HasSuffix(norm, "key") ||
 			strings.HasSuffix(norm, "kbag") {
@@ -255,7 +263,8 @@ var zipTagCanonical = map[string]string{
 }
 
 var zipTagNoise = map[string]bool{
-	"fseventsd": true, "the": true, "img": true, "manifest": false,
+	"fseventsd": true, "the": true, "img": true, "manifest": true,
+	"buildmanifest": true, "restore": true, "info": true, "status": true,
 }
 
 // deriveZipTags derives candidate image tags from the archive listing by
@@ -333,17 +342,22 @@ func requestedComponents(images []string) []component {
 	for _, img := range images {
 		img = strings.TrimSpace(img)
 		norm := normalizeTag(img)
-		if norm == "" || seen[norm] {
+		if norm == "" {
 			continue
 		}
-		seen[norm] = true
+		key := strings.Join(tagEquivalents(img), "\x00")
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		img := img // capture for the closure
 		normCpy := norm
 		out = append(out, component{
 			name: img,
 			tag:  img,
 			match: func(base string) bool {
-				return strings.Contains(normalizeTag(base), normCpy)
+				nb := normalizeTag(base)
+				return nb == normCpy || strings.HasPrefix(nb, normCpy)
 			},
 		})
 	}
@@ -354,55 +368,100 @@ func requestedComponents(images []string) []component {
 // via a parsed BuildManifest's Manifest dictionary. Matching is
 // case-insensitive and ignores non-alphanumerics. Returns the path.
 func findManifestTag(manifest map[string]interface{}, tag string) (string, bool) {
-	cands := tagEquivalents(tag)
-	for k, v := range manifest {
-		if !containsNorm(cands, normalizeTag(k)) {
-			continue
+	// Try each equivalent spelling in order so map iteration order cannot
+	// make resolution nondeterministic when aliases are present.
+	for _, c := range tagEquivalents(tag) {
+		for k, v := range manifest {
+			if normalizeTag(k) != c {
+				continue
+			}
+			entry := plistDict(v)
+			if entry == nil {
+				continue
+			}
+			info := plistDict(dictGetCI(entry, "Info"))
+			if info == nil {
+				continue
+			}
+			if p := plistString(dictGetCI(info, "Path")); p != "" {
+				return p, true
+			}
 		}
-		entry := plistDict(v)
-		if entry == nil {
-			break
-		}
-		info := plistDict(dictGetCI(entry, "Info"))
-		if info == nil {
-			break
-		}
-		if p := plistString(dictGetCI(info, "Path")); p != "" {
-			return p, true
-		}
-		return "", false
 	}
 	return "", false
 }
 
-// boardconfigMatch checks whether a path matches a boardconfig such as
-// "d10" or "d101". It matches dot-separated segments like "d10ap" but avoids
-// false positives such as "d10" matching "d101ap".
-func boardconfigMatch(path, boardconfig string) bool {
-	bc := strings.ToLower(boardconfig)
-	for _, seg := range strings.Split(strings.ToLower(filepath.Base(path)), ".") {
-		if seg == bc || seg == bc+"ap" {
+var boardTokenRe = regexp.MustCompile(`^[bdjkmn][0-9][a-z0-9]*$`)
+
+func normalizeBoardConfig(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return strings.TrimSuffix(s, "ap")
+}
+
+func pathTokens(path string) []string {
+	return strings.FieldsFunc(strings.ToLower(path), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	})
+}
+
+// pathHasBoardName reports whether a path carries a board-specific token
+// such as n82ap, d101ap or d10. Tokens like s5l8900x (SoC names) intentionally
+// do not match.
+func pathHasBoardName(path string) bool {
+	for _, tok := range pathTokens(path) {
+		if boardTokenRe.MatchString(tok) {
 			return true
 		}
-		if strings.HasPrefix(seg, bc) {
-			rest := seg[len(bc):]
-			hasDigit := false
-			for _, r := range rest {
-				if r >= '0' && r <= '9' {
-					hasDigit = true
-					break
-				}
-			}
-			if !hasDigit {
-				// e.g. seg == "d10ap" handled above; allow trailing "ap" only
-				if rest == "" || rest == "ap" {
-					return true
-				}
-			}
+	}
+	return false
+}
+
+// filterEntriesByBoard narrows matches to the requested board. If no entry
+// matches, board-agnostic entries (e.g. numeric .dmg ramdisk names) are kept
+// while entries carrying a different board name are dropped.
+func filterEntriesByBoard(matches []ZipEntry, board string) []ZipEntry {
+	if board == "" || len(matches) == 0 {
+		return matches
+	}
+	var matched []ZipEntry
+	for _, e := range matches {
+		if boardconfigMatch(e.Name, board) {
+			matched = append(matched, e)
 		}
 	}
-	// kernelcache files don't carry the boardconfig in their name.
+	if len(matched) > 0 {
+		return matched
+	}
+	var generic []ZipEntry
+	for _, e := range matches {
+		if !pathHasBoardName(e.Name) {
+			generic = append(generic, e)
+		}
+	}
+	return generic
+}
+
+// boardconfigMatch checks whether a path matches a boardconfig such as
+// "d10", "d10ap" or "D101AP". Boardconfigs are compared modulo a trailing
+// "ap" and per token, so "d10" does not match "d101ap" while "D101AP"
+// matches both "d101ap" and "d101".
+func boardconfigMatch(path, boardconfig string) bool {
+	bc := normalizeBoardConfig(boardconfig)
+	if bc == "" {
+		return false
+	}
+	for _, tok := range pathTokens(path) {
+		if normalizeBoardConfig(tok) == bc {
+			return true
+		}
+	}
+	// kernelcache files usually don't carry the boardconfig in their name.
 	if strings.HasPrefix(strings.ToLower(filepath.Base(path)), "kernelcache") {
+		for _, tok := range pathTokens(path) {
+			if boardTokenRe.MatchString(tok) {
+				return false
+			}
+		}
 		return true
 	}
 	return false
@@ -413,6 +472,7 @@ type options struct {
 	version       string
 	outputDir     string
 	boardconfig   string
+	variants      []string
 	listOnly      bool
 	keepGoing     bool
 	expectedBuild string
@@ -464,6 +524,8 @@ func main() {
 	outputFlag := flag.String("o", "", "output directory (default: current folder)")
 	outputFlagLong := flag.String("output", "", "output directory (default: current folder)")
 	boardconfigFlag := flag.String("boardconfig", "", "only download files matching this boardconfig (e.g. d10, d101)")
+	var variantFlag stringList
+	flag.Var(&variantFlag, "variant", "only use build identities whose Variant matches this case-insensitive substring (repeatable or comma-separated), e.g. Upgrade or Erase; default resolves every matching variant")
 	var imageFlag stringList
 	flag.Var(&imageFlag, "image", "download a specific image by BuildManifest tag instead of the default set (repeatable or comma-separated), e.g. -image RestoreRamDisk,LLB. Tags are case-insensitive and ignore punctuation (rootfs -> OS, sepfirmware -> SEP)")
 	tagsFlag := flag.Bool("tags", false, "list the available image tags in the IPSW for the selected board and exit")
@@ -475,24 +537,28 @@ func main() {
 	flag.Parse()
 
 	opts := options{}
-	pos := flag.Args()
-
 	opts.device = *deviceFlag
 	opts.version = *versionFlag
-	if opts.device == "" && len(pos) >= 1 {
-		opts.device = pos[0]
-	}
-	if opts.version == "" && len(pos) >= 2 {
-		opts.version = pos[1]
-	}
 	opts.outputDir = *outputFlag
 	if opts.outputDir == "" {
 		opts.outputDir = *outputFlagLong
 	}
-	if opts.outputDir == "" && len(pos) >= 3 {
-		opts.outputDir = pos[2]
+	// Fill whichever of device/version/output-dir was not supplied as a flag.
+	// This makes mixed invocations like "-device iPhone9,3 15.4" work.
+	pos := flag.Args()
+	if opts.device == "" && len(pos) > 0 {
+		opts.device = pos[0]
+		pos = pos[1:]
+	}
+	if opts.version == "" && len(pos) > 0 {
+		opts.version = pos[0]
+		pos = pos[1:]
+	}
+	if opts.outputDir == "" && len(pos) > 0 {
+		opts.outputDir = pos[0]
 	}
 	opts.boardconfig = *boardconfigFlag
+	opts.variants = variantFlag
 	opts.images = imageFlag
 	opts.tagsOnly = *tagsFlag
 	opts.keysOnly = *keysFlag
@@ -530,11 +596,66 @@ func findEntry(entries []ZipEntry, name string) (ZipEntry, bool) {
 // manifestResult holds the outcome of resolving the requested components
 // against the IPSW's BuildManifest.plist.
 type manifestResult struct {
-	paths      map[string][]string // component name -> exact path(s) inside the archive (several when a device covers multiple boards)
-	available  []string            // all tags present in the selected identity's manifest, sorted
-	board      string              // selected boardconfig ("j71sap+j71tap" when a device spans multiple boards)
-	variant    string              // selected identity variant
-	manifestOK bool
+	paths        map[string][]string // component name -> exact path(s) inside the archive (several when a device covers multiple boards/variants)
+	pathVariants map[string]string   // archive path -> variant label it came from
+	available    []string            // all tags present in the selected identities' manifests, sorted
+	board        string              // selected boardconfig ("j71sap+j71tap" when a device spans multiple boards)
+	variant      string              // selected identity variant(s)
+	manifestOK   bool
+}
+
+// componentSpansVariants reports whether the resolved entries for a component
+// come from more than one build-identity variant.
+func componentSpansVariants(mres *manifestResult, matches []ZipEntry) bool {
+	if mres == nil || len(mres.pathVariants) == 0 {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, e := range matches {
+		if v := mres.pathVariants[e.Name]; v != "" {
+			seen[v] = true
+		}
+	}
+	return len(seen) > 1
+}
+
+// entryVariantLabel returns a display suffix identifying the variant when a
+// component resolved to different files in different variants (e.g. the
+// update ramdisk vs restore ramdisk both tagged RestoreRamDisk).
+func entryVariantLabel(mres *manifestResult, matches []ZipEntry, e ZipEntry) string {
+	if !componentSpansVariants(mres, matches) {
+		return ""
+	}
+	v := mres.pathVariants[e.Name]
+	if v == "" {
+		return ""
+	}
+	return " [" + v + "]"
+}
+
+// boardCandidatesFromKeysPage extracts the per-firmware boardconfigs listed
+// in a keys page's Model / Model2 / ... parameters.
+func boardCandidatesFromKeysPage(pageData map[string]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for k, v := range pageData {
+		nk := normalizeTag(k)
+		if nk != "model" && !(strings.HasPrefix(nk, "model") && hasDigit(nk)) {
+			continue
+		}
+		for _, tok := range alphanumericTokens(v) {
+			if !boardConfigPattern.MatchString(tok) {
+				continue
+			}
+			key := strings.ToLower(tok)
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, tok)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // resolveComponents tries to resolve each requested component to the exact
@@ -547,6 +668,18 @@ func resolveManifestComponents(rzip *RemoteZip, opts *options, info *FirmwareInf
 	wikiCandidates, werr := LookupBoardConfig(opts.device)
 	if werr != nil {
 		fmt.Fprintf(os.Stderr, "  warning: could not look up boardconfig on The Apple Wiki: %v\n", werr)
+	}
+	for _, b := range boardCandidatesFromKeysPage(info.PageData) {
+		dup := false
+		for _, c := range wikiCandidates {
+			if strings.EqualFold(c, b) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			wikiCandidates = append(wikiCandidates, b)
+		}
 	}
 	if len(wikiCandidates) > 1 {
 		fmt.Fprintf(os.Stderr, "  note: The Apple Wiki lists multiple boardconfigs for %s: %s\n", opts.device, strings.Join(wikiCandidates, ", "))
@@ -613,29 +746,34 @@ func resolveManifestComponents(rzip *RemoteZip, opts *options, info *FirmwareInf
 	if manifestEntry, ok := findEntry(rzip.Entries, "BuildManifest.plist"); ok {
 		fmt.Println("Found BuildManifest.plist; resolving exact component paths...")
 		buf := new(bytes.Buffer)
+		var identities []interface{}
 		if err := rzip.Download(manifestEntry, buf, nil); err != nil {
 			fmt.Fprintf(os.Stderr, "  warning: could not download BuildManifest.plist: %v\n", err)
-			return &manifestResult{}, nil
-		}
-
-		root, err := parsePlistXML(buf.Bytes())
-		var identities []interface{}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "  warning: could not parse BuildManifest.plist: %v\n", err)
 		} else {
-			rootDict := plistDict(root)
-			if v := dictGetCI(rootDict, "ProductBuildVersion"); v != nil {
-				if build, ok := v.(string); ok && build != "" && !strings.EqualFold(build, opts.expectedBuild) {
-					fmt.Fprintf(os.Stderr, "  warning: BuildManifest build %s does not match selected build %s\n", build, opts.expectedBuild)
+			root, err := parsePlistXML(buf.Bytes())
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "  warning: could not parse BuildManifest.plist: %v\n", err)
+			} else {
+				rootDict := plistDict(root)
+				if v := dictGetCI(rootDict, "ProductBuildVersion"); v != nil {
+					if build, ok := v.(string); ok && build != "" && !strings.EqualFold(build, opts.expectedBuild) {
+						fmt.Fprintf(os.Stderr, "  warning: BuildManifest build %s does not match selected build %s\n", build, opts.expectedBuild)
+					}
 				}
-			}
-			identities = plistArray(dictGetCI(rootDict, "BuildIdentities"))
-			if len(identities) == 0 {
-				fmt.Fprintln(os.Stderr, "  warning: BuildManifest.plist contains no build identities")
+				identities = plistArray(dictGetCI(rootDict, "BuildIdentities"))
+				if len(identities) == 0 {
+					fmt.Fprintln(os.Stderr, "  warning: BuildManifest.plist contains no build identities")
+				}
 			}
 		}
 
 		if len(identities) > 0 {
+			archiveNames := make(map[string]bool, len(rzip.Entries))
+			for _, e := range rzip.Entries {
+				if !e.IsDir() {
+					archiveNames[e.Name] = true
+				}
+			}
 			// Distinct boardconfigs declared in the archive.
 			archiveBoards := map[string]string{}
 			for _, iv := range identities {
@@ -655,76 +793,88 @@ func resolveManifestComponents(rzip *RemoteZip, opts *options, info *FirmwareInf
 			}
 			fmt.Printf("Boardconfig for %s: %s\n", opts.device, strings.Join(boards, ", "))
 
-			// Resolve the components for every selected board (a device may
-			// span multiple boards sharing one IPSW).
-			res := &manifestResult{paths: map[string][]string{}}
+			// Resolve the components for every selected board and variant
+			// (a device may span multiple boards sharing one IPSW, and a
+			// tag may map to different files in different variants).
+			res := &manifestResult{paths: map[string][]string{}, pathVariants: map[string]string{}}
 			var variantLabels []string
 			for _, board := range boards {
-				ident := selectIdentity(identities, board)
-				if ident == nil {
+				selectedIdents := selectIdentities(identities, board, opts.variants)
+				if len(selectedIdents) == 0 {
+					avail := availableVariantsForBoard(identities, board)
+					if len(opts.variants) > 0 && len(avail) > 0 {
+						return nil, fmt.Errorf("no build identity for board %q matches -variant %s (available variants: %s)",
+							board, strings.Join(opts.variants, ", "), strings.Join(avail, ", "))
+					}
 					return nil, fmt.Errorf("no build identity for board %q in BuildManifest.plist (available boards: %s); use -boardconfig to pick one",
 						board, strings.Join(boardsList(archiveBoards), ", "))
-				}
-				identInfo := plistDict(dictGetCI(ident, "Info"))
-				fmt.Printf("Using build identity for board %s (%s)\n",
-					plistString(dictGetCI(identInfo, "DeviceClass")), plistString(dictGetCI(identInfo, "Variant")))
-				variant := plistString(dictGetCI(identInfo, "Variant"))
-				seen := false
-				for _, v := range variantLabels {
-					if v == variant {
-						seen = true
-						break
-					}
-				}
-				if !seen {
-					variantLabels = append(variantLabels, variant)
-				}
-
-				manifest := plistDict(dictGetCI(ident, "Manifest"))
-				if manifest == nil {
-					fmt.Fprintln(os.Stderr, "  warning: build identity has no manifest; using filename matching for board", board)
-					continue
 				}
 				if res.board == "" {
 					res.board = board
 				} else {
 					res.board += "+" + board
 				}
-				res.manifestOK = true
-				for _, c := range comps {
-					if p, ok := findManifestTag(manifest, c.tag); ok {
-						dup := false
-						for _, existing := range res.paths[c.name] {
-							if existing == p {
-								dup = true
-								break
-							}
-						}
-						if !dup {
-							res.paths[c.name] = append(res.paths[c.name], p)
-						}
-					}
-				}
-				// Only list tags that resolve to an actual file in this IPSW
-				// (some tags are metadata-only).
-				for k, v := range manifest {
-					entry := plistDict(v)
-					if entry == nil {
-						continue
-					}
-					mInfo := plistDict(dictGetCI(entry, "Info"))
-					if mInfo == nil || plistString(dictGetCI(mInfo, "Path")) == "" {
-						continue
-					}
-					seenTag := false
-					for _, t := range res.available {
-						if t == k {
-							seenTag = true
+				for _, ident := range selectedIdents {
+					identInfo := plistDict(dictGetCI(ident, "Info"))
+					fmt.Printf("Using build identity for board %s (%s)\n",
+						plistString(dictGetCI(identInfo, "DeviceClass")), plistString(dictGetCI(identInfo, "Variant")))
+					variant := plistString(dictGetCI(identInfo, "Variant"))
+					seen := false
+					for _, v := range variantLabels {
+						if v == variant {
+							seen = true
 							break
 						}
 					}
-					if !seenTag {
-						res.available = append(res.available, k)
+					if !seen {
+						variantLabels = append(variantLabels, variant)
+					}
+
+					manifest := plistDict(dictGetCI(ident, "Manifest"))
+					if manifest == nil {
+						fmt.Fprintln(os.Stderr, "  warning: build identity has no manifest; using filename matching for board", board)
+						continue
+					}
+					res.manifestOK = true
+					for _, c := range comps {
+						if p, ok := findManifestTag(manifest, c.tag); ok {
+							if _, exists := res.pathVariants[p]; !exists {
+								res.pathVariants[p] = variant
+							}
+							dup := false
+							for _, existing := range res.paths[c.name] {
+								if existing == p {
+									dup = true
+									break
+								}
+							}
+							if !dup {
+								res.paths[c.name] = append(res.paths[c.name], p)
+							}
+						}
+					}
+					// Only list tags that resolve to an actual file in this IPSW
+					// (some tags are metadata-only).
+					for k, v := range manifest {
+						entry := plistDict(v)
+						if entry == nil {
+							continue
+						}
+						mInfo := plistDict(dictGetCI(entry, "Info"))
+						p := plistString(dictGetCI(mInfo, "Path"))
+						if p == "" || !archiveNames[p] {
+							continue
+						}
+						seenTag := false
+						for _, t := range res.available {
+							if t == k {
+								seenTag = true
+								break
+							}
+						}
+						if !seenTag {
+							res.available = append(res.available, k)
+						}
 					}
 				}
 			}
@@ -762,8 +912,16 @@ func resolveManifestComponents(rzip *RemoteZip, opts *options, info *FirmwareInf
 	res := &manifestResult{paths: map[string][]string{}, board: board}
 
 	// Exact filenames from the keys page (the wiki lists these for ancient
-	// firmwares, e.g. "RestoreRamdisk = 018-3783-2.dmg").
+	// firmwares, e.g. "RestoreRamdisk = 018-3783-2.dmg"). Skip entries that
+	// explicitly belong to a different board than the selected one.
+	filterBoard := opts.boardconfig
+	if filterBoard == "" {
+		filterBoard = board
+	}
 	for k, v := range wikiComponentPaths(info.PageData, rzip.Entries, comps) {
+		if filterBoard != "" && pathHasBoardName(v) && !boardconfigMatch(v, filterBoard) {
+			continue
+		}
 		res.paths[k] = []string{v}
 	}
 
@@ -856,8 +1014,10 @@ func run(opts *options) error {
 			}
 		}
 
-		// Fall back to filename matching.
-		if matches == nil {
+		// Fall back to filename matching only when the BuildManifest path is
+		// unavailable/unusable. When a manifest is available it is
+		// authoritative and absent tags should not match unrelated files.
+		if matches == nil && !mres.manifestOK {
 			for _, e := range rzip.Entries {
 				if e.IsDir() {
 					continue
@@ -872,15 +1032,7 @@ func run(opts *options) error {
 				effectiveBoard = mres.board
 			}
 			if effectiveBoard != "" {
-				var filtered []ZipEntry
-				for _, e := range matches {
-					if boardconfigMatch(e.Name, effectiveBoard) {
-						filtered = append(filtered, e)
-					}
-				}
-				if len(filtered) > 0 {
-					matches = filtered
-				}
+				matches = filterEntriesByBoard(matches, effectiveBoard)
 			} else if len(matches) > 1 {
 				fmt.Fprintf(os.Stderr, "  note: multiple %s matches in archive and no boardconfig resolved; downloading all of them (use -boardconfig to narrow)\n", c.name)
 			}
@@ -894,6 +1046,7 @@ func run(opts *options) error {
 
 	// Explicitly requested tags that can't be found are an error, listing
 	// the available tags so the user can pick a valid one.
+	var notFoundFailures []string
 	if len(missing) > 0 && explicit {
 		msg := fmt.Sprintf("requested tag(s) not found: %s", strings.Join(missing, ", "))
 		if len(mres.available) > 0 {
@@ -908,6 +1061,9 @@ func run(opts *options) error {
 			return fmt.Errorf("%s", msg)
 		}
 		fmt.Fprintln(os.Stderr, "warning: "+msg)
+		for _, m := range missing {
+			notFoundFailures = append(notFoundFailures, fmt.Sprintf("%s: not found in IPSW", m))
+		}
 	}
 
 	total := 0
@@ -920,7 +1076,8 @@ func run(opts *options) error {
 			continue
 		}
 		for _, e := range matches {
-			fmt.Printf("  %-24s %s (%s compressed)\n", c.name, e.Name, humanSize(e.CompressedSize))
+			label := entryVariantLabel(mres, matches, e)
+			fmt.Printf("  %-24s %s%s (%s compressed)\n", c.name, e.Name, label, humanSize(e.CompressedSize))
 			total++
 		}
 	}
@@ -928,6 +1085,9 @@ func run(opts *options) error {
 		return fmt.Errorf("none of the requested components were found in the IPSW")
 	}
 	if opts.listOnly {
+		if len(notFoundFailures) > 0 {
+			return fmt.Errorf("some requested tags were not found:\n  %s", strings.Join(notFoundFailures, "\n  "))
+		}
 		return nil
 	}
 
@@ -937,18 +1097,44 @@ func run(opts *options) error {
 
 	downloaded := 0
 	var failures []string
-	seenDst := map[string]string{}
+	type seenOutput struct {
+		source    string
+		component string
+	}
+	seenDst := map[string]seenOutput{}
 	for _, c := range comps {
-		for _, e := range selected[c.name] {
+		matches := selected[c.name]
+		for _, e := range matches {
 			base := filepath.Base(e.Name)
 			dstPath := filepath.Join(opts.outputDir, base)
 			if prev, dup := seenDst[dstPath]; dup {
-				fmt.Printf("Skipping %s (%s and %s resolve to the same file)\n", base, prev, c.name)
-				continue
+				if prev.source == e.Name {
+					fmt.Printf("Skipping %s (%s and %s resolve to the same file)\n", base, prev.component, c.name)
+					continue
+				}
+				// Different archive paths can share a basename (for example
+				// same-named files from different variants); preserve both
+				// using a path-derived filename rather than dropping one.
+				dstPath = uniqueOutputPath(opts.outputDir, e.Name, func(candidate string) bool {
+					_, exists := seenDst[candidate]
+					return !exists
+				})
+				if dstPath == "" {
+					failures = append(failures, fmt.Sprintf("%s: could not choose a unique output filename", base))
+					continue
+				}
+				fmt.Printf("  note: %s resolves to multiple archive paths; also saving %s as %s\n",
+					base, e.Name, filepath.Base(dstPath))
+				base = filepath.Base(dstPath)
 			}
-			seenDst[dstPath] = c.name
+			seenDst[dstPath] = seenOutput{source: e.Name, component: c.name}
 
-			fmt.Printf("Downloading %s (as %s)...\n", base, c.name)
+			label := entryVariantLabel(mres, matches, e)
+			if label != "" {
+				fmt.Printf("Downloading %s%s (as %s)...\n", base, label, c.name)
+			} else {
+				fmt.Printf("Downloading %s (as %s)...\n", base, c.name)
+			}
 			f, err := os.Create(dstPath)
 			if err != nil {
 				failures = append(failures, fmt.Sprintf("%s: %v", base, err))
@@ -993,6 +1179,7 @@ func run(opts *options) error {
 	}
 
 	fmt.Printf("Done: %d file(s) downloaded to %s\n", downloaded, opts.outputDir)
+	failures = append(failures, notFoundFailures...)
 	if len(failures) > 0 {
 		return fmt.Errorf("some downloads failed:\n  %s", strings.Join(failures, "\n  "))
 	}
@@ -1057,6 +1244,30 @@ func printComponentKeys(info *FirmwareInfo, comps []component, jsonOut bool) err
 			strings.Join(missing, ", "))
 	}
 	return nil
+}
+
+// uniqueOutputPath picks a non-colliding filename under dir for entryName,
+// derived from its archive path. It returns "" only if no candidate is
+// available (practically impossible).
+func uniqueOutputPath(dir, entryName string, available func(string) bool) string {
+	sanitized := strings.NewReplacer("/", "_", "\\", "_").Replace(entryName)
+	base := filepath.Base(sanitized)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "image"
+	}
+	cand := filepath.Join(dir, base)
+	if available(cand) {
+		return cand
+	}
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for i := 2; i < 10000; i++ {
+		cand = filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
+		if available(cand) {
+			return cand
+		}
+	}
+	return ""
 }
 
 // boardSuffix renders the resolved board for the tag-listing header.
